@@ -1,0 +1,263 @@
+/**************************************************************
+  ESP32 Integrated Coop + Fish Tank + Blynk
+  - RTC minute-edge: every new minute -> servo 90° for 2s
+  - Coop: DHT22 temp/hum + LDR -> LED (Auto) with Manual override (Blynk)
+  - Tank: Ultrasonic -> Pump (Auto) with Manual override (Blynk)
+  - Water temperature: LM35DZ on ADC GPIO34 (with calibration offset)
+  - Blynk:
+      V1  coop temp (°C)
+      V2  coop humidity (%)
+      V3  LDR raw (0..4095)
+      V4  water level (cm; -1 = no echo)
+      V5  tank temperature (LM35DZ, °C)
+      V7  pump state (0/1)           [telemetry]
+      V8  coop LED state (0/1)       [telemetry]
+      V9  LED Manual Mode (0=Auto,1=Manual)
+      V10 LED Manual State (0=OFF,1=ON when Manual)
+      V11 Pump Manual Mode (0=Auto,1=Manual)
+      V12 Pump Manual State (0=OFF,1=ON when Manual)
+**************************************************************/
+
+// --------- Blynk setup ---------
+#define BLYNK_TEMPLATE_ID "TMPL6k0ihbUy6"
+#define BLYNK_TEMPLATE_NAME "Automated Integrated Farming"
+#define BLYNK_AUTH_TOKEN "zsX1FueNX6Pi7PoBVVirXH5pByFE96tO"
+
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+BlynkTimer blynkTimer;
+
+// --------- Includes ---------
+#include <Wire.h>
+#include "RTClib.h"
+#include <ESP32Servo.h>
+#include <DHT.h>
+
+// --------- Pins ---------
+#define PIN_SERVO        13
+#define PIN_DHT          15
+#define PIN_LDR_ADC      33
+#define PIN_COOP_LED     32
+#define PIN_US_TRIG       5
+#define PIN_US_ECHO      18     // MUST level-shift Echo to 3.3V
+#define PIN_PUMP_RELAY   23
+#define PIN_LM35_ADC     34     // LM35DZ output to ADC (add 0.1uF Vout->GND near sensor)
+
+// --------- Devices ---------
+DHT dht(PIN_DHT, DHT22);
+RTC_DS3231 rtc;
+Servo feeder;
+
+// --------- Thresholds ---------
+// Coop
+float COOP_TEMP_LOW_LIGHT_ON = 32.0f;   // °C
+int   LDR_NIGHT_THRESHOLD    = 2000;    // 0..4095
+// Tank
+float TANK_LEVEL_LOW_CM      = 15.0f;   // dist > 15 cm -> pump ON
+
+// --------- State ---------
+int  lastMinute         = -1;    // minute-edge trigger
+bool pumpOn             = false; // actual hardware state
+bool coopLedOn          = false; // actual hardware state
+
+// Manual overrides (Blynk)
+bool ledManualMode  = false;     // V9:  0=Auto, 1=Manual
+bool ledManualState = false;     // V10: 0=OFF, 1=ON (used when Manual)
+bool pumpManualMode  = false;    // V11: 0=Auto, 1=Manual
+bool pumpManualState = false;    // V12: 0=OFF, 1=ON (used when Manual)
+
+// DHT cache
+float coopT = NAN, coopH = NAN;
+unsigned long lastDHTRead = 0;
+const unsigned long DHT_INTERVAL = 2000; // ms
+
+// LM35 calibration (edit to suit your calibration)
+// If your water should be ~30°C but reads ~8°C raw, set offset ~+22.0
+float LM35_CAL_GAIN   = 1.00f;   // keep 1.00 unless you do a 2-point calibration
+float LM35_CAL_OFFSET = 22.00f;  // tweak this so your measured water matches reality
+
+// --------- WiFi ---------
+char ssid[] = "admin";
+char pass[] = "12345678";
+
+// --------- Helpers ---------
+long measureDistanceCM() {
+  digitalWrite(PIN_US_TRIG, LOW); delayMicroseconds(2);
+  digitalWrite(PIN_US_TRIG, HIGH); delayMicroseconds(10);
+  digitalWrite(PIN_US_TRIG, LOW);
+  long us = pulseIn(PIN_US_ECHO, HIGH, 25000UL);   // ~4m max, 25ms timeout
+  if (us == 0) return -1;                          // timeout / invalid
+  return us / 58;                                   // µs to cm
+}
+
+// Read LM35DZ with averaging and calibration
+float readLM35C() {
+  const int SAMPLES = 10;
+  long sum = 0;
+  for (int i = 0; i < SAMPLES; i++) {
+    sum += analogRead(PIN_LM35_ADC);
+    delay(5);
+  }
+  float avgCounts = sum / (float)SAMPLES;
+  // Using 11 dB attenuation -> 0..3.3V range
+  float voltage = (avgCounts * 3.3f) / 4095.0f;
+  float tRawC   = voltage * 100.0f;                   // 10 mV/°C
+  float tCalC   = LM35_CAL_GAIN * tRawC + LM35_CAL_OFFSET;
+  return tCalC;
+}
+
+// Feed once per call (90° then back for 2s)
+void doFeed() {
+  feeder.write(90);
+  delay(2000);
+  feeder.write(0);
+}
+
+// Apply outputs considering manual overrides
+void applyCoopLED(bool autoWantLight) {
+  if (ledManualMode) {
+    coopLedOn = ledManualState;
+  } else {
+    coopLedOn = autoWantLight;
+  }
+  digitalWrite(PIN_COOP_LED, coopLedOn ? HIGH : LOW);
+  Blynk.virtualWrite(V8, coopLedOn ? 1 : 0);  // telemetry
+}
+
+void applyPump(long distCM) {
+  bool autoWantPump = (distCM > 0 && distCM > TANK_LEVEL_LOW_CM);
+  if (pumpManualMode) {
+    pumpOn = pumpManualState;
+  } else {
+    pumpOn = autoWantPump;
+  }
+  digitalWrite(PIN_PUMP_RELAY, pumpOn ? HIGH : LOW);
+  Blynk.virtualWrite(V7, pumpOn ? 1 : 0);     // telemetry
+}
+
+// --------- Blynk: incoming controls ---------
+BLYNK_WRITE(V9)  { ledManualMode  = param.asInt() == 1; }
+BLYNK_WRITE(V10) { ledManualState = param.asInt() == 1; }
+BLYNK_WRITE(V11) { pumpManualMode = param.asInt() == 1; }
+BLYNK_WRITE(V12) { pumpManualState= param.asInt() == 1; }
+
+// --------- Blynk: send measurements ---------
+void sendToBlynk() {
+  // Push cached DHT (may be NAN before first valid read)
+  Blynk.virtualWrite(V1, isnan(coopT) ? 0 : coopT);
+  Blynk.virtualWrite(V2, isnan(coopH) ? 0 : coopH);
+
+  int ldrRaw = analogRead(PIN_LDR_ADC);
+  Blynk.virtualWrite(V3, ldrRaw);
+
+  long distCM = measureDistanceCM();
+  Blynk.virtualWrite(V4, distCM);
+
+  float tankC = readLM35C();
+  Blynk.virtualWrite(V5, isnan(tankC) ? 0 : tankC);
+
+  // Also push current override flags so the app shows actual states after reconnect
+  Blynk.virtualWrite(V7, pumpOn ? 1 : 0);
+  Blynk.virtualWrite(V8, coopLedOn ? 1 : 0);
+  Blynk.virtualWrite(V9, ledManualMode ? 1 : 0);
+  Blynk.virtualWrite(V10, ledManualState ? 1 : 0);
+  Blynk.virtualWrite(V11, pumpManualMode ? 1 : 0);
+  Blynk.virtualWrite(V12, pumpManualState ? 1 : 0);
+}
+
+// ---------------- Setup ----------------
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  pinMode(PIN_US_TRIG, OUTPUT);
+  pinMode(PIN_US_ECHO, INPUT);
+  pinMode(PIN_COOP_LED, OUTPUT);
+  pinMode(PIN_PUMP_RELAY, OUTPUT);
+  digitalWrite(PIN_COOP_LED, LOW);
+  digitalWrite(PIN_PUMP_RELAY, LOW);
+
+  dht.begin();
+
+  // ADC for LM35
+  analogReadResolution(12);                 // 0..4095
+  analogSetPinAttenuation(PIN_LM35_ADC, ADC_11db); // 0..3.3V range
+
+  // Servo
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  ESP32PWM::allocateTimer(2);
+  ESP32PWM::allocateTimer(3);
+  feeder.setPeriodHertz(50);
+  feeder.attach(PIN_SERVO, 500, 2500);
+  feeder.write(0);
+
+  // RTC
+  Wire.begin(21, 22);
+  rtc.begin();
+
+  // WiFi + Blynk
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+  blynkTimer.setInterval(1000L, sendToBlynk); // push to Blynk every second
+
+  Serial.println("\n== Farm Controller + Blynk (Manual overrides + LM35 water temp) ==");
+}
+
+// ---------------- Loop -----------------
+void loop() {
+  Blynk.run();
+  blynkTimer.run();
+
+  DateTime now = rtc.now();
+
+  // --- Servo feed test every new minute ---
+  int currentMinute = now.minute();
+  if (currentMinute != lastMinute) {
+    lastMinute = currentMinute;
+    doFeed();
+    Serial.print("[TEST] Minute edge "); Serial.print(currentMinute);
+    Serial.println(" -> Servo 90° for 2s");
+  }
+
+  // --- DHT22 (rate-limited, cached valid values) ---
+  if (millis() - lastDHTRead >= DHT_INTERVAL) {
+    lastDHTRead = millis();
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+    if (!isnan(t) && !isnan(h)) { coopT = t; coopH = h; }
+    else { Serial.println("[DHT] Read failed."); }
+  }
+
+  // --- LDR & Coop LED (Auto or Manual) ---
+  int ldrRaw = analogRead(PIN_LDR_ADC);
+  bool autoWantLight = false;
+  if (!isnan(coopT) && coopT < COOP_TEMP_LOW_LIGHT_ON) autoWantLight = true;
+  else if (ldrRaw > LDR_NIGHT_THRESHOLD)               autoWantLight = true;
+  applyCoopLED(autoWantLight);
+
+  // --- Ultrasonic & Pump (Auto or Manual) ---
+  long distCM = measureDistanceCM();
+  applyPump(distCM);
+
+  // --- Serial status (1 Hz) ---
+  static unsigned long lastPrint = 0;
+  if (millis() - lastPrint > 1000) {
+    lastPrint = millis();
+
+    float tankC = readLM35C();
+
+    Serial.print(now.timestamp(DateTime::TIMESTAMP_TIME));
+    Serial.print(" | Coop T/H: ");
+    if (!isnan(coopT)) { Serial.print(coopT); Serial.print("C "); }
+    else               { Serial.print("NA "); }
+    if (!isnan(coopH)) { Serial.print(coopH); Serial.print("% "); }
+    else               { Serial.print("NA "); }
+    Serial.print(" | LDR: "); Serial.print(ldrRaw);
+    Serial.print(" | Level cm: "); Serial.print(distCM);
+    Serial.print(" | TankT(LM35): "); Serial.print(tankC, 2); Serial.print("C");
+    Serial.print(" | LED: "); Serial.print(coopLedOn ? "ON" : "OFF");
+    Serial.print(ledManualMode ? " [MAN]" : " [AUTO]");
+    Serial.print(" | Pump: "); Serial.print(pumpOn ? "ON" : "OFF");
+    Serial.println(pumpManualMode ? " [MAN]" : " [AUTO]");
+  }
+}
